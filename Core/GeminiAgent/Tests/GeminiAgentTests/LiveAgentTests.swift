@@ -209,6 +209,18 @@ final class LiveAgentTests: XCTestCase {
         XCTAssertEqual(agent.state, .idle)
     }
 
+    func testTalkNotForThePhoneEndsQuietly() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": [element(1, "Button", "Next", y: 0)]])
+        let (agent, socket) = make(phone, [call("ignore")])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { agent.state == .idle }
+        XCTAssertEqual(socket.kinds.last, "toolResponse")
+        XCTAssertNil(summary)
+        XCTAssertNil(problem)
+        let done = await phone.done
+        XCTAssertEqual(done, [])
+    }
+
     func testKeysGoTogetherInOrder() async throws {
         let phone = FakePhone(at: "calc", screens: ["calc": [element(1, "Key", "1", y: 0), element(2, "Key", "2", y: 50)]])
         let (agent, _) = make(phone, [calls([("tap", ["number": 1, "label": "1"]), ("tap", ["number": 2, "label": "2"]), ("tap", ["number": 1, "label": "1"])]),
@@ -218,6 +230,30 @@ final class LiveAgentTests: XCTestCase {
         let done = await phone.done
         XCTAssertEqual(done, ["tap 1", "tap 2", "tap 1"])
         XCTAssertEqual(summary, "121")
+    }
+}
+
+final class SpeechStartTests: XCTestCase {
+    /// 100 ms of sound, marked so that it can be found again.
+    private func sound(_ mark: UInt8) -> Data { Data(repeating: mark, count: 3_200) }
+
+    func testKeepsTheFirstWord() {
+        var start = SpeechStart()
+        for _ in 0..<30 { XCTAssertNil(start.hear(sound(0), loudness: 0.004)) }
+        XCTAssertNil(start.hear(sound(1), loudness: 0.03))
+        XCTAssertNil(start.hear(sound(2), loudness: 0.03))
+        let begun = start.hear(sound(3), loudness: 0.03)
+        XCTAssertGreaterThanOrEqual(begun?.count ?? 0, 32_000)
+        XCTAssertEqual(begun?.suffix(9_600), sound(1) + sound(2) + sound(3))
+        XCTAssertLessThan(start.floor * 3, 0.03, "the speech itself must not count as noise")
+    }
+
+    func testKnocksAndSteadyNoiseDoNotStart() {
+        var start = SpeechStart()
+        for index in 0..<50 { XCTAssertNil(start.hear(sound(0), loudness: index % 10 == 0 ? 0.3 : 0.004)) }
+        var fan = SpeechStart()
+        for _ in 0..<100 { _ = fan.hear(sound(0), loudness: 0.02) }
+        for _ in 0..<100 { XCTAssertNil(fan.hear(sound(0), loudness: 0.02)) }
     }
 }
 
