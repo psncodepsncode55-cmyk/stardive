@@ -15,7 +15,12 @@ jobs:
   # Only on request: Mac runners are scarce and can queue for a long time.
   ipa:
     if: github.event_name == 'workflow_dispatch'
-    runs-on: xcode-27
+    # Whichever Mac is free first; both make the same app.
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26-intel, xcode-27]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +31,7 @@ jobs:
           set -o pipefail
           xcodebuild -project Amer.xcodeproj -scheme Amer -configuration Release -sdk iphoneos \
             -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build \
-            | grep -E 'error:|warning: .*Voice|BUILD' 
+            | grep -E 'error:|BUILD'
       - name: Package
         run: |
           mkdir -p out/Payload
@@ -35,6 +40,6 @@ jobs:
           (cd out && zip -qry Amer.ipa Payload)
       - uses: actions/upload-artifact@v4
         with:
-          name: Amer
+          name: Amer-${{ matrix.mac }}
           path: out/Amer.ipa
           if-no-files-found: error
