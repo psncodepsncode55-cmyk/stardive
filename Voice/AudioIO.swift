@@ -33,7 +33,8 @@ final class AudioIO {
             engine.attach(player)
             engine.connect(player, to: engine.mainMixerNode, format: speechFormat)
             let tap = Tap(sampleRate: format.sampleRate)
-            try input.installAudioTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+            // @Sendable: this runs on the audio thread, not on the main actor.
+            input.installTap(onBus: 0, bufferSize: 2048, format: format) { @Sendable [weak self] buffer, _ in
                 guard let (audio, loudness) = tap.receive(buffer) else { return }
                 DispatchQueue.main.async {
                     guard let self, self.engine != nil else { return }
@@ -113,7 +114,7 @@ final class AudioIO {
         samples.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
         waiting += 1
         let current = generation
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { @Sendable [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.generation == current else { return }
                 self.waiting -= 1
@@ -136,13 +137,12 @@ final class AudioIO {
 
         init(sampleRate: Double) { converter = PCM16Converter(inputSampleRate: sampleRate) }
 
-        func receive(_ buffer: AVReadOnlyAudioPCMBuffer) -> (Data, Float)? {
-            guard buffer.frameLength > 0, case .float(let channel) = buffer.channelData(0) else { return nil }
-            return channel.withUnsafeBufferPointer { samples in
-                var sum: Float = 0
-                for sample in samples { sum += sample * sample }
-                return (converter.convert(samples), (sum / Float(samples.count)).squareRoot())
-            }
+        func receive(_ buffer: AVAudioPCMBuffer) -> (Data, Float)? {
+            guard buffer.frameLength > 0, let channel = buffer.floatChannelData?[0] else { return nil }
+            let samples = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+            var sum: Float = 0
+            for sample in samples { sum += sample * sample }
+            return (converter.convert(samples), (sum / Float(samples.count)).squareRoot())
         }
     }
 }

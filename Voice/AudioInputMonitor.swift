@@ -1,4 +1,4 @@
-// Modified from Stardive's App/AudioInputMonitor.swift: messages in Arabic.
+// Modified from Stardive's App/AudioInputMonitor.swift: messages in Arabic, and the classic interruption notification so it also builds with Xcode 26.
 import AVFoundation
 
 /// One monitor per session. A stopped engine can leave a perfectly healthy speech
@@ -24,13 +24,15 @@ final class AudioInputMonitor {
         self.pause = pause
         self.resume = resume
         self.fail = fail
-        observe(AVAudioSession.didBecomeInactiveNotification) { monitor, notification in
-            guard let context = notification.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext else { return }
-            monitor.deactivated(by: context.source)
-        }
-        observe(AVAudioSession.resumptionRecommendationNotification) { monitor, notification in
-            guard let context = notification.userInfo?[AVAudioSession.resumptionContextKey] as? AVAudioSession.ResumptionContext else { return }
-            monitor.resumption(context.recommendation)
+        observe(AVAudioSession.interruptionNotification) { monitor, notification in
+            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+            switch AVAudioSession.InterruptionType(rawValue: raw) {
+            case .began: monitor.interruptionBegan()
+            case .ended:
+                let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                monitor.interruptionEnded(resume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume))
+            default: break
+            }
         }
         observe(AVAudioSession.routeChangeNotification) { monitor, notification in
             guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else { return }
@@ -47,17 +49,16 @@ final class AudioInputMonitor {
         observe(AVAudioSession.mediaServicesWereResetNotification) { monitor, _ in monitor.recover() }
     }
 
-    func deactivated(by source: AVAudioSession.DeactivationSource) {
-        // Replacing our own tap deactivates the session too. Only the system can interrupt it.
-        guard source == .system, !interrupted, !observers.isEmpty else { return }
+    func interruptionBegan() {
+        guard !interrupted, !observers.isEmpty else { return }
         interrupted = true
         suspend()
     }
 
-    func resumption(_ recommendation: AVAudioSession.ResumptionRecommendation) {
+    func interruptionEnded(resume: Bool) {
         guard interrupted, !observers.isEmpty else { return }
         interrupted = false
-        if recommendation == .shouldResume {
+        if resume {
             recover()
         } else {
             failed("انقطع المايك. اضغط تشغيل مرة ثانية.")
