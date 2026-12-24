@@ -228,6 +228,7 @@ public final class LiveAgent {
         var responses: [[String: Any]] = []
         var told: [String] = []
         var over: (summary: String, success: Bool)?
+        var ignored = false
         var index = 0
         do {
             while index < calls.count {
@@ -238,6 +239,9 @@ public final class LiveAgent {
                     results = ["skipped: first ask the user"]
                 } else if name == "done" {
                     over = (arguments["summary"] as? String ?? "", arguments["success"] as? Bool ?? true)
+                    results = ["ok"]
+                } else if name == "ignore" {
+                    ignored = true
                     results = ["ok"]
                 } else if let keys = keyRun(calls[index...]) {
                     // Calculator and keypad keys do not move the screen, so they go in one request.
@@ -269,6 +273,15 @@ public final class LiveAgent {
         }
         working -= 1
         session.send(["toolResponse": ["functionResponses": responses]])
+        if ignored, over == nil {
+            // Talk that was not for the phone ends without a sound.
+            watchdog?.cancel()
+            active = false
+            asked = nil
+            approved = nil
+            show(.idle, "")
+            return
+        }
         if let over {
             finish(over.summary, problem: over.success ? nil : (over.summary.isEmpty ? "ما قدرت أسويها." : over.summary))
             return
