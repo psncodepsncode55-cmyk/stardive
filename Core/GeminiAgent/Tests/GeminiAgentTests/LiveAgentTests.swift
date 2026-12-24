@@ -97,13 +97,13 @@ final class LiveAgentTests: XCTestCase {
     private var problem: String?
     private var questions = 0
 
-    private func make(_ phone: FakePhone, _ replies: [[String: Any]], silence: Duration = .seconds(5)) -> (LiveAgent, FakeSocket) {
+    private func make(_ phone: FakePhone, _ replies: [[String: Any]], silence: Duration = .seconds(5), jobs: JobBook? = nil) -> (LiveAgent, FakeSocket) {
         let socket = FakeSocket(replies)
         var timing = LiveAgent.Timing()
         timing.settle = .milliseconds(1)
         timing.secondLook = .milliseconds(1)
         timing.silence = silence
-        let agent = LiveAgent(phone: phone, session: LiveSession(connect: { socket }), timing: timing)
+        let agent = LiveAgent(phone: phone, session: LiveSession(connect: { socket }), timing: timing, jobs: jobs ?? JobBook())
         agent.onFinish = { [weak self] in self?.summary = $0; self?.problem = $1 }
         agent.onQuestion = { [weak self] in self?.questions += 1 }
         return (agent, socket)
@@ -207,6 +207,79 @@ final class LiveAgentTests: XCTestCase {
         agent.beginTalk(); agent.endTalk()
         try await wait { self.problem != nil }
         XCTAssertEqual(agent.state, .idle)
+    }
+
+    /// What the tools answered, in order.
+    private func results(_ socket: FakeSocket) -> [String] {
+        socket.sent.compactMap { $0["toolResponse"] as? [String: Any] }.flatMap { $0["functionResponses"] as? [[String: Any]] ?? [] }
+            .compactMap { ($0["response"] as? [String: Any])?["result"] as? String }
+    }
+
+    /// The same reply, with what the user was heard to say.
+    private func said(_ words: String, _ reply: [String: Any]) -> [String: Any] {
+        reply.merging(["serverContent": ["inputTranscription": ["text": words]]]) { $1 }
+    }
+
+    func testWorkBecomesAJobAfterAYes() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": [element(1, "Button", "Next", y: 0)]])
+        let book = JobBook()
+        let save = call("save_job", ["name": "الصبح", "steps": ["اضغط Next"]])
+        let (agent, socket) = make(phone, [said("اضغط نكست", call("tap", ["number": 1, "label": "Next"])), call("done", ["success": true, "summary": "تم"]),
+                                           call("save_job", ["name": "الصبح", "steps": ["غلط"]]), save, speech("أحفظها؟"),
+                                           said("اي", call("confirm_save")), call("done", ["success": true, "summary": "انحفظت"])], jobs: book)
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.summary == "تم" }
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 1 }
+        XCTAssertEqual(book.jobs, [], "nothing is saved before the yes")
+        XCTAssertTrue(results(socket).contains { $0.contains("اضغط نكست") && $0.contains("tapped Next") })
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.summary == "انحفظت" }
+        XCTAssertEqual(book.jobs, [Job(name: "الصبح", steps: ["اضغط Next"])])
+    }
+
+    func testANoSavesNothing() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": []])
+        let book = JobBook()
+        let (agent, _) = make(phone, [call("save_job", ["name": "x", "steps": ["y"]]), call("save_job", ["name": "x", "steps": ["y"]]), speech("أحفظها؟"), said("لا", call("confirm_save")),
+                                      call("done", ["success": true, "summary": "ما حفظت"])], jobs: book)
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 1 }
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.summary != nil }
+        XCTAssertEqual(book.jobs, [])
+    }
+
+    func testASavedJobStillAsksBeforeSending() async throws {
+        let phone = FakePhone(at: "chat", screens: ["chat": chat])
+        let book = JobBook()
+        XCTAssertTrue(book.save(Job(name: "تقرير الصبح", steps: ["اضغط إرسال"])))
+        let send = call("tap", ["number": 2, "label": "إرسال"])
+        let (agent, socket) = make(phone, [call("open_job", ["name": "تقرير الصبح"]), call("ask_user"), speech("شنو أكتب؟"), said("اي", send), speech("أرسلها؟")], jobs: book)
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 1 }
+        XCTAssertTrue(results(socket)[0].contains("1. اضغط إرسال"))
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 2 }
+        let done = await phone.done
+        XCTAssertEqual(done, [], "an answer to a question is not a yes to sending")
+    }
+
+    func testJobsStayOnDisk() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("jobs.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let book = JobBook(file: file)
+        XCTAssertTrue(book.save(Job(name: "تقرير الصبح", steps: ["1"])))
+        XCTAssertTrue(book.save(Job(name: "إغلاق", steps: ["1"])))
+        XCTAssertTrue(book.save(Job(name: "اغلاق", steps: ["2"])), "another spelling is the same job")
+        XCTAssertEqual(JobBook(file: file).jobs.map(\.steps), [["1"], ["2"]])
+        XCTAssertEqual(book.find("الصبح")?.name, "تقرير الصبح")
+        XCTAssertNil(book.find("شي ثاني"))
+        book.remove("اغلاق")
+        XCTAssertEqual(JobBook(file: file).jobs.count, 1)
+        try Data("broken".utf8).write(to: file)
+        XCTAssertEqual(JobBook(file: file).jobs, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path).count, 1, "the damaged file is kept")
     }
 
     func testTalkNotForThePhoneEndsQuietly() async throws {
