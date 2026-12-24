@@ -48,13 +48,13 @@ final class VoiceController: ObservableObject {
             }
             let phone = try await connectRunner()
             try audio.start { [weak self] in self?.microphone($0, $1) }
-            connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key)))
+            connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key), errors: PhoneErrors.agent))
             isRunning = true
             keepMicrophoneAlive()
             add("session started")
         } catch {
             audio.stop()
-            problem = LiveAgent.describe(error)
+            problem = PhoneErrors.explain(error)
         }
     }
 
