@@ -1,0 +1,40 @@
+# XcodeGen project for Amer (Voice/), the Gemini 4 Live app. Stardive's own app stays in project.yml.
+name: Amer
+options:
+  deploymentTarget:
+    iOS: "27.0"
+packages:
+  RunnerClient:
+    path: Core/RunnerClient
+  GeminiAgent:
+    path: Core/GeminiAgent
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Amer:
+    type: application
+    platform: iOS
+    sources: [Voice]
+    dependencies:
+      - package: RunnerClient
+      - package: GeminiAgent
+    info:
+      path: Voice/Info.plist
+      properties:
+        CFBundleDisplayName: آمر
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: يسمع أوامرك لما تضغط تكلم.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.amer.voice
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
