@@ -1,5 +1,4 @@
 import Foundation
-import RunnerClient
 import StardiveProtocol
 
 /// Listens to one spoken command at a time, shows Gemini the screen and does what it asks,
@@ -19,6 +18,20 @@ public final class LiveAgent {
         /// How long the model may stay silent.
         public var silence: Duration = .seconds(20)
         public init() {}
+    }
+
+    /// What the phone's errors mean, so that this package needs no particular phone.
+    public struct Errors: Sendable {
+        /// The reason when the phone refused one action and the work can go on; nil otherwise.
+        public var refusal: @Sendable (Error) -> String?
+        /// What to tell the user.
+        public var explain: @Sendable (Error) -> String
+
+        public init(refusal: @escaping @Sendable (Error) -> String? = { _ in nil },
+                    explain: @escaping @Sendable (Error) -> String = { "\($0)" }) {
+            self.refusal = refusal
+            self.explain = explain
+        }
     }
 
     /// The state, and a short line to show.
@@ -46,6 +59,7 @@ public final class LiveAgent {
     private let phone: any PhoneControl
     private let session: LiveSession
     private let timing: Timing
+    private let errors: Errors
 
     /// Goes up with every command and stop. Work from an earlier one sees that and ends.
     private var turn = 0
@@ -63,10 +77,11 @@ public final class LiveAgent {
     private var approved: Risk?
     private var began = ContinuousClock.now
 
-    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing()) {
+    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing(), errors: Errors = Errors()) {
         self.phone = phone
         self.session = session
         self.timing = timing
+        self.errors = errors
         session.onMessage = { [weak self] in self?.receive($0) }
         session.onClose = { [weak self] in self?.closed($0) }
     }
@@ -122,7 +137,7 @@ public final class LiveAgent {
                 self.watch()
             } catch {
                 guard let self, self.turn == current else { return }
-                self.fail(Self.describe(error))
+                self.fail(self.errors.explain(error))
             }
         }
     }
@@ -249,7 +264,7 @@ public final class LiveAgent {
             }
         } catch {
             guard turn == current else { return }
-            fail(Self.describe(error))
+            fail(errors.explain(error))
             return
         }
         working -= 1
@@ -329,8 +344,9 @@ public final class LiveAgent {
         }
         do {
             try await phone.perform(action, decidedFrom: screen)
-        } catch RunnerError.rpc(_, let message) {
-            result = "failed: \(message.prefix(200))"
+        } catch {
+            guard let reason = errors.refusal(error) else { throw error }
+            result = "failed: \(reason.prefix(200))"
         }
         guard turn == current else { throw CancellationError() }
         try await settle(turn: current)
@@ -409,17 +425,6 @@ public final class LiveAgent {
     static func list(_ screen: Observation) -> String {
         let lines = screen.elements.prefix(150).map { "\($0.index) \($0.kind) \"\($0.name.prefix(100))\"" }
         return "App: \(screen.appBundleID)\(screen.keyboardVisible ? ", keyboard open" : "")\nScreen elements:\n" + lines.joined(separator: "\n")
-    }
-
-    public static func describe(_ error: Error) -> String {
-        switch error as? RunnerError {
-        case .unreachable: "برنامج iCTRL مو شغال. افتحه من الشاشة الرئيسية وارجع."
-        case .timeout: "iCTRL تأخر وايد وما رد."
-        case .phoneLocked: "التلفون مقفل. افتحه أول."
-        case .notPaired, .unauthorized: "لازم توافق على ربط iCTRL من جديد. وقف وشغل."
-        case .pairingDenied: "ما انقبل الربط مع iCTRL."
-        default: (error as? LocalizedError)?.errorDescription ?? "\(error)"
-        }
     }
 }
 

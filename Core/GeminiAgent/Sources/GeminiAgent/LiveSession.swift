@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// A message connection to the Live service. Tests use a pretend one.
 public protocol LiveSocket: AnyObject, Sendable {
