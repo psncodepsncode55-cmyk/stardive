@@ -54,12 +54,35 @@ public final class LiveAgent {
         var app: String
         /// What the text fields said, so a yes to one text never sends another.
         var fields: [String]
+
+        static let save = Risk(name: "save_job", app: "", fields: [])
+        static let question = Risk(name: "ask_user", app: "", fields: [])
+    }
+
+    /// One finished command, kept in memory so it can be taught as a job.
+    private struct Work {
+        var heard: String
+        var actions: [String]
+        var answer: String
+        var at: ContinuousClock.Instant
+
+        var line: String {
+            "User: \(heard.isEmpty ? "(unclear)" : heard)\nDone: \(actions.isEmpty ? "nothing" : actions.joined(separator: "; "))\nYou said: \(answer)"
+        }
     }
 
     private let phone: any PhoneControl
     private let session: LiveSession
     private let timing: Timing
     private let errors: Errors
+    private let jobs: JobBook
+    private var recent: [Work] = []
+    /// What worked in this command.
+    private var actions: [String] = []
+    private var draft: Job?
+    /// The model has been given the record in this command, so its steps are not made up.
+    private var hasRecord = false
+    private var stepLimit = 40
 
     /// Goes up with every command and stop. Work from an earlier one sees that and ends.
     private var turn = 0
@@ -77,7 +100,8 @@ public final class LiveAgent {
     private var approved: Risk?
     private var began = ContinuousClock.now
 
-    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing(), errors: Errors = Errors()) {
+    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing(), errors: Errors = Errors(), jobs: JobBook = JobBook()) {
+        self.jobs = jobs
         self.phone = phone
         self.session = session
         self.timing = timing
@@ -92,7 +116,16 @@ public final class LiveAgent {
     public func beginTalk() {
         let question = asked
         abandon()
-        if session.needsReplacing { session.close() } else { asked = question }
+        if session.needsReplacing { session.close() }
+        // A new conversation has not seen what the yes was for, so that has to be asked again.
+        // A question or a job to save is told to it below.
+        if session.isOpen || question == .save || question == .question { asked = question }
+        var extra = jobs.jobs.isEmpty ? "" : "\nSaved jobs: " + jobs.jobs.map(\.name).joined(separator: "; ")
+        if !session.isOpen, !recentWork(4).isEmpty { extra += "\nEarlier commands, for reference only:\n" + recentWork(4) }
+        if !session.isOpen, question == .save, let draft { extra += "\nWaiting for the yes to save: \(Self.text(draft))" }
+        actions = []
+        stepLimit = 40
+        hasRecord = false
         turn += 1
         active = true
         heard = ""
@@ -109,7 +142,7 @@ public final class LiveAgent {
             if let jpeg = screen.jpeg {
                 self.session.send(["realtimeInput": ["video": Self.image(jpeg)]])
             }
-            self.session.send(["realtimeInput": ["text": Self.list(screen)]])
+            self.session.send(["realtimeInput": ["text": Self.list(screen) + extra]])
             return screen
         }
     }
@@ -152,6 +185,7 @@ public final class LiveAgent {
     }
 
     private func abandon() {
+        if active, state != .listening { remember("(stopped)") }
         turn += 1
         active = false
         look?.cancel(); ending?.cancel(); work?.cancel(); watchdog?.cancel()
@@ -202,6 +236,7 @@ public final class LiveAgent {
         watchdog?.cancel()
         if asked != nil {
             active = false
+            remember(said)
             show(.asking, said)
             log("asks: \(said)")
             onQuestion?()
@@ -249,6 +284,7 @@ public final class LiveAgent {
                     guard turn == current else { return }
                     approved = nil
                     results = keys.map { "tapped \($0.name)" }
+                    actions += results
                     try await settle(turn: current)
                 } else {
                     results = [try await perform(name, arguments, turn: current)]
@@ -258,7 +294,7 @@ public final class LiveAgent {
                     let call = calls[index]
                     let callName = call["name"] as? String ?? ""
                     steps += 1
-                    log("\(callName): \(result)")
+                    log("\(callName): \(result.prefix(100))")
                     told.append("\(callName): \(result)")
                     var response: [String: Any] = ["name": callName, "response": ["result": result], "scheduling": "SILENT"]
                     if let id = call["id"] { response["id"] = id }
@@ -286,14 +322,14 @@ public final class LiveAgent {
             finish(over.summary, problem: over.success ? nil : (over.summary.isEmpty ? "ما قدرت أسويها." : over.summary))
             return
         }
-        guard steps <= 40 else {
+        guard steps <= stepLimit else {
             fail("خطوات وايد وما خلص. وقفته.")
             return
         }
         said = ""
         var parts: [[String: Any]] = []
         if let jpeg = screen?.jpeg { parts.append(["inlineData": Self.image(jpeg)]) }
-        let next = asked == nil ? "Continue the same command, or call done if it is finished." : "Ask the user now."
+        let next = asked == nil ? "Continue the same command, or call done if it is finished." : "Ask the user now, in one short sentence, and call no tool."
         parts.append(["text": "Results: \(told.joined(separator: "; "))\n\(screen.map(Self.list) ?? "")\n\(next)"])
         session.send(["clientContent": ["turns": [["role": "user", "parts": parts] as [String: Any]], "turnComplete": true] as [String: Any]])
         show(.thinking, "")
@@ -352,6 +388,27 @@ public final class LiveAgent {
             action = .home
         case "wait":
             action = .wait(seconds: min(5, (arguments["seconds"] as? NSNumber)?.doubleValue ?? 1))
+        case "ask_user":
+            asked = .question
+            return "Ask the user now and wait for the answer."
+        case "open_job":
+            guard let job = jobs.find(arguments["name"] as? String ?? "") else {
+                return jobs.jobs.isEmpty ? "no job is saved yet" : "no such job. Saved jobs: \(jobs.jobs.map(\.name).joined(separator: "; "))"
+            }
+            stepLimit = 100
+            return Self.text(job)
+        case "save_job":
+            return prepare(arguments)
+        case "confirm_save":
+            guard let job = draft else { return "NOT SAVED: call save_job first" }
+            guard yes == .save else {
+                asked = .save
+                return "NOT SAVED: this needs the user's yes. Say the name and the steps briefly, ask, and wait."
+            }
+            guard !RiskCheck.refuses(heard) else { return "NOT SAVED: the user did not agree. If they want a change, call save_job again; otherwise call done." }
+            guard jobs.save(job) else { return "NOT SAVED: the phone could not store it. Call done and say so." }
+            draft = nil
+            return "saved \(job.name)"
         default:
             return "not done: unknown tool"
         }
@@ -361,9 +418,59 @@ public final class LiveAgent {
             guard let reason = errors.refusal(error) else { throw error }
             result = "failed: \(reason.prefix(200))"
         }
+        if !result.hasPrefix("failed"), let line = Self.describe(action, result) { actions.append(line) }
         guard turn == current else { throw CancellationError() }
         try await settle(turn: current)
         return result
+    }
+
+    private func prepare(_ arguments: [String: Any]) -> String {
+        func clean(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        let name = clean(arguments["name"] as? String ?? "")
+        let steps = (arguments["steps"] as? [String] ?? []).map(clean).filter { !$0.isEmpty }
+        guard !name.isEmpty, name.count <= 60 else { return "NOT SAVED: give a short name" }
+        guard hasRecord else {
+            hasRecord = true
+            let work = recentWork(12)
+            return "NOT PREPARED YET. The record of the last commands:\n\(work.isEmpty ? "(nothing)" : work)\n"
+                + (jobs.find(name).map { "The job as saved now:\n\(Self.text($0))\n" } ?? "")
+                + "Call save_job again with the complete steps, checked against this."
+        }
+        guard !steps.isEmpty, steps.count <= 40, steps.allSatisfy({ $0.count <= 300 }) else { return "NOT SAVED: give 1 to 40 short steps" }
+        let isNew = !jobs.jobs.contains { $0.name == name }
+        guard !isNew || jobs.jobs.count < 50 else { return "NOT SAVED: 50 jobs are saved already. The user can delete some in the app." }
+        draft = Job(name: name, steps: steps)
+        asked = .save
+        return "NOT SAVED YET: this needs the user's yes. Say the name and the steps briefly, ask whether to save \(isNew ? "it" : "it in place of the old one"), and wait."
+    }
+
+    private func remember(_ answer: String) {
+        guard !actions.isEmpty || !heard.isEmpty else { return }
+        recent.append(Work(heard: heard, actions: actions, answer: answer, at: .now))
+        if recent.count > 20 { recent.removeFirst(recent.count - 20) }
+        actions = []
+    }
+
+    /// The last commands of the past two hours, oldest first.
+    private func recentWork(_ count: Int) -> String {
+        recent.filter { ContinuousClock.now - $0.at < .seconds(7_200) }.suffix(count).map(\.line).joined(separator: "\n\n")
+    }
+
+    /// What an action did, in words. nil for waiting, which is not worth teaching.
+    private static func describe(_ action: Action, _ result: String) -> String? {
+        switch action {
+        case .tap, .tapPoint: result
+        case .type(let text): "typed \"\(text)\""
+        case .open(let app): "opened the app \(app)"
+        case .enter: "pressed Return"
+        case .swipe(let direction): "swiped \(direction.rawValue)"
+        case .home: "went to the Home Screen"
+        default: nil
+        }
+    }
+
+    private static func text(_ job: Job) -> String {
+        "Job \"\(job.name)\":\n" + job.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
     }
 
     /// nil when the user has just said yes to exactly this; otherwise the answer for the model.
@@ -394,6 +501,7 @@ public final class LiveAgent {
 
     private func finish(_ summary: String, problem: String?) {
         watchdog?.cancel()
+        if active { remember(problem ?? summary) }
         active = false
         asked = nil
         approved = nil
