@@ -68,7 +68,8 @@ struct HomeView: View {
         if !voice.note.isEmpty { return voice.note }
         guard voice.isRunning else { return "اضغط تشغيل، وبعدها تقدر تطلع من التطبيق." }
         return switch voice.state {
-        case .idle: "جاهز. اضغط وتكلم."
+        case .idle: !voice.handsFree ? "جاهز. اضغط وتكلم."
+            : voice.handsFreeWaits ? "صار أكثر من خطأ. اضغط وتكلم." : "أسمعك على طول. تكلم."
         case .listening: "أسمعك…"
         case .thinking: "أفكر…"
         case .acting: "أشتغل…"
@@ -127,6 +128,12 @@ struct SettingsView: View {
                     Text("ينحفظ في Keychain داخل هالآيفون بس.")
                 }
                 .disabled(voice.isRunning)
+
+                Section {
+                    Toggle("يسمعني على طول", isOn: $voice.handsFree)
+                } footer: {
+                    Text("تكلم بأي وقت ومن أي تطبيق، بدون ضغط. يوقف مؤقتاً إذا الآيفون مقفل أو في تطبيق ثاني يشغل صوت؛ وقتها انقر ظهر الآيفون. أي كلام قريب من الآيفون ممكن ينرسل لـGoogle، فاضغط «إطفاء» إذا ما تحتاجه.")
+                }
 
                 Section("الكلام من أي تطبيق") {
                     Text("إعدادات الآيفون ← تسهيلات الاستخدام ← اللمس ← النقر على الخلف ← نقر مزدوج ← اختر «تكلم».")

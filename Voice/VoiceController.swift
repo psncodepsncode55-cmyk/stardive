@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import GeminiAgent
 import RunnerClient
+import UIKit
 
 /// The app's one session: microphone, Gemini 4 Live and the phone.
 @MainActor
@@ -19,12 +20,25 @@ final class VoiceController: ObservableObject {
     @Published private(set) var level: Float = 0
     @Published private(set) var hasKey = SecretStore.get(.gemini) != nil
     @Published private(set) var log: [String] = []
+    /// Listens again by itself after every command, without a button.
+    @Published var handsFree = UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(handsFree, forKey: "handsFree")
+            problemsInARow = 0
+        }
+    }
+    /// Too many commands failed one after the other, so it waits for the button.
+    var handsFreeWaits: Bool { problemsInARow >= 3 }
 
     private let audio = AudioIO()
     private var agent: LiveAgent?
     private var monitor: AudioInputMonitor?
     private var watch: Timer?
     private var speech = SpeechEnd()
+    private var speechStart = SpeechStart()
+    private var startedBySpeech = false
+    private var deafUntil = ContinuousClock.now
+    @Published private var problemsInARow = 0
     private var levelShown = ContinuousClock.now
     private let systemVoice = AVSpeechSynthesizer()
 
@@ -49,6 +63,7 @@ final class VoiceController: ObservableObject {
             let phone = try await connectRunner()
             try audio.start { [weak self] in self?.microphone($0, $1) }
             connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key), errors: PhoneErrors.agent))
+            problemsInARow = 0
             isRunning = true
             keepMicrophoneAlive()
             add("session started")
@@ -76,6 +91,7 @@ final class VoiceController: ObservableObject {
     /// During work it stops the work and listens.
     func talk() {
         guard let agent, monitor?.paused != true else { return }
+        problemsInARow = 0
         if state == .listening {
             endSentence()
         } else {
@@ -108,8 +124,9 @@ final class VoiceController: ObservableObject {
             case .listening:
                 self.heard = ""; self.answer = ""; self.problem = ""
                 self.systemVoice.stopSpeaking(at: .immediate)
-                self.speech.begin()
-                self.audio.play(.listen)
+                self.speech.begin(floor: self.speechStart.floor, speaking: self.startedBySpeech)
+                // A tone now would cover what the user is saying.
+                if !self.startedBySpeech { self.audio.play(.listen) }
             case .asking:
                 self.answer = detail
             default: break
@@ -130,9 +147,11 @@ final class VoiceController: ObservableObject {
             self.answer = summary
             if let problem {
                 self.problem = problem
+                self.problemsInARow += 1
                 self.audio.play(.problem)
                 self.say(problem)
             } else {
+                self.problemsInARow = 0
                 self.audio.play(.done)
             }
         }
@@ -153,7 +172,7 @@ final class VoiceController: ObservableObject {
             level = state == .listening ? min(1, loudness * 8) : 0
         }
         guard state == .listening else {
-            if state == .idle { speech.idle(loudness) }
+            if state == .idle { waitForSpeech(data, loudness) } else { speechStart.forget() }
             return
         }
         agent?.hear(data)
@@ -164,6 +183,21 @@ final class VoiceController: ObservableObject {
             agent?.stop()
             audio.play(.problem)
         }
+    }
+
+    /// While idle: begins a command as soon as somebody speaks. Until then the sound stays here.
+    private func waitForSpeech(_ data: Data, _ loudness: Float) {
+        // The phone's own voice, and its echo, is not the user.
+        if audio.isPlaying || systemVoice.isSpeaking { deafUntil = .now + .milliseconds(500) }
+        guard ContinuousClock.now >= deafUntil else { return speechStart.forget() }
+        guard let begun = speechStart.hear(data, loudness: loudness), handsFree, !handsFreeWaits, let agent,
+              // Not a video or music, and not with the iPhone locked.
+              !AVAudioSession.sharedInstance().isOtherAudioPlaying,
+              UIApplication.shared.isProtectedDataAvailable else { return }
+        startedBySpeech = true
+        agent.beginTalk()
+        startedBySpeech = false
+        agent.hear(begun)
     }
 
     private func endSentence() {

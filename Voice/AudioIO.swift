@@ -14,6 +14,7 @@ final class AudioIO {
     private var player: AVAudioPlayerNode?
     private let speechFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
     private var waiting = 0
+    var isPlaying: Bool { waiting > 0 }
     private var generation = 0
     private var whenQuiet: (() -> Void)?
 
@@ -155,14 +156,11 @@ struct SpeechEnd {
 
     enum Verdict { case listening, finished, nothingSaid }
 
-    /// Follows the room's noise while nobody is asked to speak.
-    mutating func idle(_ loudness: Float) {
-        floor = min(0.03, max(0.001, floor * 0.95 + loudness * 0.05))
-    }
-
-    mutating func begin(at now: ContinuousClock.Instant = .now) {
+    /// `floor` is the room's noise. `speaking` when the user has already begun.
+    mutating func begin(floor: Float, speaking: Bool, at now: ContinuousClock.Instant = .now) {
+        self.floor = floor
         began = now
-        lastSpeech = nil
+        lastSpeech = speaking ? now : nil
     }
 
     mutating func hear(_ loudness: Float, at now: ContinuousClock.Instant = .now) -> Verdict {
