@@ -1,0 +1,219 @@
+import AVFoundation
+import Combine
+import Foundation
+import GeminiAgent
+import RunnerClient
+
+/// The app's one session: microphone, Gemini 4 Live and the phone.
+@MainActor
+final class VoiceController: ObservableObject {
+    static let shared = VoiceController()
+
+    @Published private(set) var isStarting = false
+    @Published private(set) var isRunning = false
+    @Published private(set) var state = LiveAgent.State.idle
+    @Published private(set) var note = ""
+    @Published private(set) var heard = ""
+    @Published private(set) var answer = ""
+    @Published private(set) var problem = ""
+    @Published private(set) var level: Float = 0
+    @Published private(set) var hasKey = SecretStore.get(.gemini) != nil
+    @Published private(set) var log: [String] = []
+
+    private let audio = AudioIO()
+    private var agent: LiveAgent?
+    private var monitor: AudioInputMonitor?
+    private var watch: Timer?
+    private var speech = SpeechEnd()
+    private var levelShown = ContinuousClock.now
+    private let systemVoice = AVSpeechSynthesizer()
+
+    private init() {}
+
+    // MARK: - Session
+
+    func start() async {
+        guard !isRunning, !isStarting else { return }
+        problem = ""
+        guard let key = SecretStore.get(.gemini) else {
+            problem = "حط مفتاح Gemini في الإعدادات أول."
+            return
+        }
+        isStarting = true
+        defer { isStarting = false; note = "" }
+        do {
+            guard await AVAudioApplication.requestRecordPermission() else {
+                problem = "لازم تسمح بالمايك من إعدادات الآيفون."
+                return
+            }
+            let phone = try await connectRunner()
+            try audio.start { [weak self] in self?.microphone($0, $1) }
+            connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key)))
+            isRunning = true
+            keepMicrophoneAlive()
+            add("session started")
+        } catch {
+            audio.stop()
+            problem = LiveAgent.describe(error)
+        }
+    }
+
+    func stop() {
+        agent?.stop()
+        agent = nil
+        watch?.invalidate()
+        watch = nil
+        monitor?.stop()
+        monitor = nil
+        audio.stop()
+        isRunning = false
+        state = .idle
+        level = 0
+        add("session stopped")
+    }
+
+    /// The one talk control: starts listening, or ends the sentence when already listening.
+    /// During work it stops the work and listens.
+    func talk() {
+        guard let agent, monitor?.paused != true else { return }
+        if state == .listening {
+            endSentence()
+        } else {
+            agent.beginTalk()
+        }
+    }
+
+    func stopWork() { agent?.stop() }
+
+    func saveKey(_ key: String) -> Bool {
+        let saved = SecretStore.set(key, for: .gemini)
+        hasKey = SecretStore.get(.gemini) != nil
+        problem = ""
+        return saved
+    }
+
+    func removeKey() {
+        SecretStore.remove(.gemini)
+        hasKey = SecretStore.get(.gemini) != nil
+    }
+
+    // MARK: - Parts
+
+    private func connect(_ agent: LiveAgent) {
+        self.agent = agent
+        agent.onState = { [weak self] state, detail in
+            guard let self else { return }
+            self.state = state
+            switch state {
+            case .listening:
+                self.heard = ""; self.answer = ""; self.problem = ""
+                self.systemVoice.stopSpeaking(at: .immediate)
+                self.speech.begin()
+                self.audio.play(.listen)
+            case .asking:
+                self.answer = detail
+            default: break
+            }
+        }
+        agent.onHeard = { [weak self] in self?.heard = $0 }
+        agent.onAudio = { [weak self] in self?.audio.play($0) }
+        agent.onSilence = { [weak self] in self?.audio.silence() }
+        agent.onQuestion = { [weak self] in
+            guard let self else { return }
+            self.audio.afterSpeech { [weak self] in
+                guard let self, self.state == .asking else { return }
+                self.agent?.beginTalk()
+            }
+        }
+        agent.onFinish = { [weak self] summary, problem in
+            guard let self else { return }
+            self.answer = summary
+            if let problem {
+                self.problem = problem
+                self.audio.play(.problem)
+                self.say(problem)
+            } else {
+                self.audio.play(.done)
+            }
+        }
+        agent.onLog = { [weak self] in self?.add($0) }
+    }
+
+    /// Problems are read by the iPhone's own voice, because the user is usually in another app.
+    private func say(_ text: String) {
+        let words = AVSpeechUtterance(string: text)
+        words.voice = AVSpeechSynthesisVoice(language: "ar-SA")
+        systemVoice.usesApplicationAudioSession = true
+        systemVoice.speak(words)
+    }
+
+    private func microphone(_ data: Data, _ loudness: Float) {
+        if ContinuousClock.now - levelShown > .milliseconds(100) {
+            levelShown = .now
+            level = state == .listening ? min(1, loudness * 8) : 0
+        }
+        guard state == .listening else {
+            if state == .idle { speech.idle(loudness) }
+            return
+        }
+        agent?.hear(data)
+        switch speech.hear(loudness) {
+        case .listening: break
+        case .finished: endSentence()
+        case .nothingSaid:
+            agent?.stop()
+            audio.play(.problem)
+        }
+    }
+
+    private func endSentence() {
+        audio.play(.heard)
+        agent?.endTalk()
+    }
+
+    private func keepMicrophoneAlive() {
+        monitor = AudioInputMonitor(engine: { [weak self] in self?.audio.engine }, pause: { [weak self] in
+            // A sentence cut in half must not become a command.
+            self?.agent?.stop()
+            self?.audio.stop()
+        }, resume: { [weak self] in
+            guard let self, self.isRunning else { throw CancellationError() }
+            try self.audio.start { [weak self] in self?.microphone($0, $1) }
+        }, fail: { [weak self] message in
+            self?.stop()
+            self?.problem = message
+        })
+        watch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.monitor?.check(buffers: self.audio.buffers)
+            }
+        }
+    }
+
+    /// Uses the stored pairing with the on-phone runner, or asks the user to approve a new one.
+    private func connectRunner() async throws -> RunnerClient {
+        if let stored = SecretStore.get(.runner),
+           let credentials = try? JSONDecoder().decode(RunnerCredentials.self, from: Data(stored.utf8)) {
+            let client = RunnerClient(credentials: credentials)
+            do {
+                _ = try await client.call("device_info")
+                return client
+            } catch RunnerError.unauthorized {
+                // The runner no longer knows this key; pair again below.
+                SecretStore.remove(.runner)
+            }
+        }
+        note = "وافق على طلب iCTRL اللي يطلع لك فوق"
+        let client = RunnerClient(credentials: nil)
+        let credentials = try await client.pair(clientName: "Amer")
+        SecretStore.set(String(decoding: try JSONEncoder().encode(credentials), as: UTF8.self), for: .runner)
+        return client
+    }
+
+    /// Kept in memory only, until the app quits.
+    private func add(_ line: String) {
+        log.append(line)
+        if log.count > 300 { log.removeFirst(log.count - 300) }
+    }
+}
