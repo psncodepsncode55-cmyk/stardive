@@ -1,0 +1,245 @@
+import StardiveProtocol
+import XCTest
+@testable import GeminiAgent
+
+/// Stands in for the Live service: `reply` answers each picture or finished command.
+private final class FakeSocket: LiveSocket, @unchecked Sendable {
+    private let lock = NSLock()
+    private var log: [[String: Any]] = []
+    private let stream: AsyncThrowingStream<String, Error>
+    private let input: AsyncThrowingStream<String, Error>.Continuation
+    private var replies: [[String: Any]]
+    let closeText = ""
+
+    init(_ replies: [[String: Any]]) {
+        self.replies = replies
+        (stream, input) = AsyncThrowingStream.makeStream(of: String.self)
+    }
+
+    var sent: [[String: Any]] { lock.withLock { log } }
+    var kinds: [String] {
+        sent.map { message in
+            if let live = message["realtimeInput"] as? [String: Any] { return live.keys.first! }
+            return message.keys.first!
+        }
+    }
+
+    func send(_ text: String) {
+        let message = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
+        let answer: [String: Any]? = lock.withLock {
+            log.append(message)
+            if message["setup"] != nil { return ["setupComplete": [String: Any]()] }
+            let live = message["realtimeInput"] as? [String: Any]
+            guard message["clientContent"] != nil || live?["activityEnd"] != nil, !replies.isEmpty else { return nil }
+            return replies.removeFirst()
+        }
+        guard let answer else { return }
+        input.yield(String(decoding: try! JSONSerialization.data(withJSONObject: answer), as: UTF8.self))
+    }
+
+    func receive() async throws -> String {
+        for try await text in stream { return text }
+        throw CancellationError()
+    }
+
+    func close() { input.finish() }
+}
+
+private actor FakePhone: PhoneControl {
+    var screens: [String: [ScreenElement]]
+    var at: String
+    var moves: [String: String]
+    var done: [String] = []
+
+    init(at: String, screens: [String: [ScreenElement]], moves: [String: String] = [:]) {
+        self.at = at
+        self.screens = screens
+        self.moves = moves
+    }
+
+    func observe(includeImage: Bool) async throws -> Observation {
+        Observation(jpeg: Data([1, 2, 3]), width: 400, height: 800, elements: screens[at]!, appBundleID: at)
+    }
+
+    func perform(_ action: Action, decidedFrom observation: Observation) async throws {
+        let what: String
+        switch action {
+        case .tap(let number): what = "tap \(observation.element(number)!.label)"
+        case .tapPoint(let x, let y): what = "point \(Int(x)),\(Int(y))"
+        case .open(let app): what = "open \(app)"
+        case .type(let text): what = "type \(text)"
+        default: what = "\(action)"
+        }
+        done.append(what)
+        if let next = moves[what] { at = next }
+    }
+}
+
+private func element(_ index: Int, _ kind: String, _ label: String, y: Double) -> ScreenElement {
+    ScreenElement(index: index, kind: kind, label: label, x: 0, y: y, width: 400, height: 40)
+}
+
+private func call(_ name: String, _ arguments: [String: Any] = [:]) -> [String: Any] {
+    ["toolCall": ["functionCalls": [["id": "1", "name": name, "args": arguments] as [String: Any]]]]
+}
+
+private func calls(_ list: [(String, [String: Any])]) -> [String: Any] {
+    ["toolCall": ["functionCalls": list.enumerated().map { ["id": "\($0.offset)", "name": $0.element.0, "args": $0.element.1] as [String: Any] }]]
+}
+
+private func speech(_ text: String) -> [String: Any] {
+    ["serverContent": ["outputTranscription": ["text": text], "turnComplete": true] as [String: Any]]
+}
+
+@MainActor
+final class LiveAgentTests: XCTestCase {
+    private var summary: String?
+    private var problem: String?
+    private var questions = 0
+
+    private func make(_ phone: FakePhone, _ replies: [[String: Any]], silence: Duration = .seconds(5)) -> (LiveAgent, FakeSocket) {
+        let socket = FakeSocket(replies)
+        var timing = LiveAgent.Timing()
+        timing.settle = .milliseconds(1)
+        timing.secondLook = .milliseconds(1)
+        timing.silence = silence
+        let agent = LiveAgent(phone: phone, session: LiveSession(connect: { socket }), timing: timing)
+        agent.onFinish = { [weak self] in self?.summary = $0; self?.problem = $1 }
+        agent.onQuestion = { [weak self] in self?.questions += 1 }
+        return (agent, socket)
+    }
+
+    private func wait(_ condition: () -> Bool, line: UInt = #line) async throws {
+        for _ in 0..<600 where !condition() { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(condition(), "timed out", line: line)
+    }
+
+    private let chat = [element(1, "TextField", "Message", y: 700), element(2, "Button", "إرسال", y: 750)]
+
+    func testCommandRunsToDoneInOrder() async throws {
+        let phone = FakePhone(at: "home", screens: ["home": [element(1, "Icon", "Settings", y: 0)],
+                                                    "settings": [element(1, "Cell", "Wi-Fi, Home", y: 0), element(2, "Cell", "Bluetooth", y: 50)],
+                                                    "wifi": [element(1, "Switch", "Wi-Fi (on)", y: 0)]],
+                              moves: ["open Settings": "settings", "tap Wi-Fi, Home": "wifi"])
+        let (agent, socket) = make(phone, [call("open_app", ["name": "Settings"]), call("tap", ["number": 1, "label": "Wi-Fi, Home"]),
+                                           call("done", ["success": true, "summary": "تم"])])
+        agent.beginTalk()
+        agent.hear(Data([0, 0]))
+        agent.endTalk()
+        try await wait { self.summary != nil }
+        XCTAssertEqual(summary, "تم")
+        XCTAssertNil(problem)
+        let done = await phone.done
+        XCTAssertEqual(done, ["open Settings", "tap Wi-Fi, Home"])
+        let kinds = socket.kinds
+        XCTAssertEqual(Array(kinds.prefix(2)), ["setup", "activityStart"])
+        XCTAssertLessThan(kinds.firstIndex(of: "video")!, kinds.firstIndex(of: "activityEnd")!)
+        XCTAssertLessThan(kinds.firstIndex(of: "text")!, kinds.firstIndex(of: "activityEnd")!)
+        XCTAssertEqual(kinds.suffix(5), ["toolResponse", "clientContent", "toolResponse", "clientContent", "toolResponse"])
+    }
+
+    func testSendWaitsForYesAndThenRunsOnce() async throws {
+        let phone = FakePhone(at: "chat", screens: ["chat": chat])
+        let send = call("tap", ["number": 2, "label": "إرسال"])
+        let (agent, _) = make(phone, [send, speech("أرسلها؟"), send, send, speech("أرسل مرة ثانية؟")])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 1 }
+        var done = await phone.done
+        XCTAssertEqual(done, [])
+        XCTAssertEqual(agent.state, .asking)
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 2 }
+        done = await phone.done
+        XCTAssertEqual(done, ["tap إرسال"], "one yes is for one tap")
+    }
+
+    func testChangedTextNeedsANewYes() async throws {
+        let phone = FakePhone(at: "chat", screens: ["chat": chat, "other": [element(1, "TextField", "Message (else)", y: 700), chat[1]]],
+                              moves: ["type else": "other"])
+        let send = call("tap", ["number": 2, "label": "إرسال"])
+        let (agent, _) = make(phone, [send, speech("أرسلها؟"), call("type_text", ["text": "else"]), send, speech("أرسل هذي؟")])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 1 }
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.questions == 2 }
+        let done = await phone.done
+        XCTAssertEqual(done, ["type else"])
+    }
+
+    func testWrongNumberNeverTapsAnotherThing() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": [element(1, "Button", "Edit", y: 0), element(2, "Button", "Share", y: 50)]])
+        let (agent, _) = make(phone, [call("tap", ["number": 1, "label": "Share"]), call("tap", ["number": 1, "label": "Camera"]),
+                                      call("done", ["success": false, "summary": "ما لقيته"])])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.problem != nil }
+        let done = await phone.done
+        XCTAssertEqual(done, ["tap Share"])
+        XCTAssertEqual(problem, "ما لقيته")
+    }
+
+    func testPasswordsAreNotTyped() async throws {
+        let phone = FakePhone(at: "login", screens: ["login": [element(1, "SecureTextField", "Password", y: 0)]])
+        let (agent, _) = make(phone, [call("type_text", ["text": "x"]), call("done", ["success": false, "summary": "اكتبها انت"])])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.problem != nil }
+        let done = await phone.done
+        XCTAssertEqual(done, [])
+    }
+
+    func testStopEndsTheWork() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": [element(1, "Button", "Next", y: 0)]])
+        let tap = call("tap", ["number": 1, "label": "Next"])
+        let (agent, _) = make(phone, [tap, call("wait", ["seconds": 5]), tap])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { agent.state == .acting }
+        agent.stop()
+        let before = await phone.done.count
+        try await Task.sleep(for: .milliseconds(200))
+        let after = await phone.done.count
+        XCTAssertLessThanOrEqual(after, max(before, 1))
+        XCTAssertEqual(agent.state, .idle)
+        XCTAssertNil(summary)
+    }
+
+    func testSilentModelFails() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": []])
+        let (agent, _) = make(phone, [], silence: .milliseconds(50))
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.problem != nil }
+        XCTAssertEqual(agent.state, .idle)
+    }
+
+    func testKeysGoTogetherInOrder() async throws {
+        let phone = FakePhone(at: "calc", screens: ["calc": [element(1, "Key", "1", y: 0), element(2, "Key", "2", y: 50)]])
+        let (agent, _) = make(phone, [calls([("tap", ["number": 1, "label": "1"]), ("tap", ["number": 2, "label": "2"]), ("tap", ["number": 1, "label": "1"])]),
+                                      speech("121")])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.summary != nil }
+        let done = await phone.done
+        XCTAssertEqual(done, ["tap 1", "tap 2", "tap 1"])
+        XCTAssertEqual(summary, "121")
+    }
+}
+
+final class RiskCheckTests: XCTestCase {
+    private func risky(_ kind: String, _ label: String) -> Bool {
+        let screen = Observation(jpeg: nil, width: 400, height: 800, elements: [element(1, kind, label, y: 0)])
+        return RiskCheck.isRisky(x: 10, y: 10, name: label, on: screen)
+    }
+
+    func testRiskyNames() {
+        for label in ["Send", "إرسال", "ارسال", "حذف", "الدفع", "تأكيد", "Place Order", "Delete Chat", "نشر"] {
+            XCTAssertTrue(risky("Button", label), label)
+        }
+        for label in ["Settings", "الإعدادات", "Posts", "حول", "Wi-Fi", "رجوع"] {
+            XCTAssertFalse(risky("Button", label), label)
+        }
+        XCTAssertFalse(risky("Key", "Delete"))
+        XCTAssertFalse(risky("TextField", "Send a message"))
+    }
+
+    func testRefusals() {
+        for text in ["لا", "لا خلاص لا ترسل", "No.", "Don't send it", "كنسل"] { XCTAssertTrue(RiskCheck.refuses(text), text) }
+        for text in ["اي", "إي طرشها", "yes send it", "الحين"] { XCTAssertFalse(RiskCheck.refuses(text), text) }
+    }
+}
