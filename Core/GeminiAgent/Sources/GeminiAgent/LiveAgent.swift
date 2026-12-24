@@ -100,8 +100,8 @@ public final class LiveAgent {
     private var approved: Risk?
     private var began = ContinuousClock.now
 
-    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing(), errors: Errors = Errors(), jobs: JobBook = JobBook()) {
-        self.jobs = jobs
+    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing(), errors: Errors = Errors(), jobs: JobBook? = nil) {
+        self.jobs = jobs ?? JobBook()
         self.phone = phone
         self.session = session
         self.timing = timing
