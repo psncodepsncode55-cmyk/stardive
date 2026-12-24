@@ -103,6 +103,7 @@ struct SettingsView: View {
     @State private var draft = ""
     @State private var checking = false
     @State private var result = ""
+    @State private var removing: Job?
 
     private var key: String? {
         let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -128,6 +129,22 @@ struct SettingsView: View {
                     Text("ينحفظ في Keychain داخل هالآيفون بس.")
                 }
                 .disabled(voice.isRunning)
+
+                Section {
+                    if voice.jobs.isEmpty { Text("ما علمته شي للحين.").foregroundStyle(.secondary) }
+                    ForEach(voice.jobs) { job in
+                        DisclosureGroup(job.name) {
+                            ForEach(Array(job.steps.enumerated()), id: \.offset) { index, step in
+                                Text("\(index + 1). \(step)").font(.callout)
+                            }
+                            Button("احذفها", role: .destructive) { removing = job }
+                        }
+                    }
+                } header: {
+                    Text("اللي تعلمته")
+                } footer: {
+                    Text("سو الشغلة بالأوامر، وبعدها قول: «احفظ اللي سويناه باسم …». عشان تشغلها قول: «سو …». للتصحيح قول شنو الغلط و«عدلها». لا تعلمه كلمات سر، لأن الخطوات تنرسل لـGoogle.")
+                }
 
                 Section {
                     Toggle("يسمعني على طول", isOn: $voice.handsFree)
@@ -160,6 +177,10 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("الإعدادات")
+            .confirmationDialog("تحذف «\(removing?.name ?? "")»؟", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                                titleVisibility: .visible, presenting: removing) { job in
+                Button("احذفها", role: .destructive) { voice.removeJob(job) }
+            }
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("تم") { dismiss() } } }
         }
     }

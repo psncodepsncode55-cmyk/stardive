@@ -30,6 +30,10 @@ final class VoiceController: ObservableObject {
     /// Too many commands failed one after the other, so it waits for the button.
     var handsFreeWaits: Bool { problemsInARow >= 3 }
 
+    /// The jobs the user taught.
+    @Published private(set) var jobs: [Job] = []
+    private let book = JobBook(file: URL.applicationSupportDirectory.appending(path: "jobs.json"))
+
     private let audio = AudioIO()
     private var agent: LiveAgent?
     private var monitor: AudioInputMonitor?
@@ -42,7 +46,12 @@ final class VoiceController: ObservableObject {
     private var levelShown = ContinuousClock.now
     private let systemVoice = AVSpeechSynthesizer()
 
-    private init() {}
+    private init() {
+        jobs = book.jobs
+        book.onChange = { [weak self] in self?.jobs = $0 }
+    }
+
+    func removeJob(_ job: Job) { book.remove(job.name) }
 
     // MARK: - Session
 
@@ -62,7 +71,7 @@ final class VoiceController: ObservableObject {
             }
             let phone = try await connectRunner()
             try audio.start { [weak self] in self?.microphone($0, $1) }
-            connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key), errors: PhoneErrors.agent))
+            connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key), errors: PhoneErrors.agent, jobs: book))
             problemsInARow = 0
             isRunning = true
             keepMicrophoneAlive()
