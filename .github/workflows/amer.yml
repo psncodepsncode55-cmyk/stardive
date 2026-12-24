@@ -1,0 +1,37 @@
+name: Amer
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test --package-path Core/GeminiAgent
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate --spec voice.yml
+      - name: Build without signing (iloader signs it on the PC)
+        run: |
+          set -o pipefail
+          xcodebuild -project Amer.xcodeproj -scheme Amer -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build \
+            | grep -E 'error:|warning: .*Voice|BUILD' 
+      - name: Package
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Release-iphoneos/Amer.app out/Payload/
+          cp LICENSE NOTICE out/Payload/Amer.app/
+          (cd out && zip -qry Amer.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Amer
+          path: out/Amer.ipa
+          if-no-files-found: error
