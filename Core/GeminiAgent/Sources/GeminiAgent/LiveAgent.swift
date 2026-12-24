@@ -1,0 +1,468 @@
+import Foundation
+import RunnerClient
+import StardiveProtocol
+
+/// Listens to one spoken command at a time, shows Gemini the screen and does what it asks,
+/// until the command is finished.
+@MainActor
+public final class LiveAgent {
+    public enum State: Equatable, Sendable {
+        case idle, listening, thinking, acting
+        /// Something risky waits for the user's yes.
+        case asking
+    }
+
+    public struct Timing: Sendable {
+        /// Pause before looking again after an action, and before a second look when nothing changed.
+        public var settle: Duration = .milliseconds(150)
+        public var secondLook: Duration = .milliseconds(350)
+        /// How long the model may stay silent.
+        public var silence: Duration = .seconds(20)
+        public init() {}
+    }
+
+    /// The state, and a short line to show.
+    public var onState: ((State, String) -> Void)?
+    /// 24 kHz 16-bit speech from the model.
+    public var onAudio: ((Data) -> Void)?
+    /// Speech playing now should stop.
+    public var onSilence: (() -> Void)?
+    /// The model asked for a yes; open the microphone once its speech has played.
+    public var onQuestion: (() -> Void)?
+    /// A command ended. `problem` is nil when it went well.
+    public var onFinish: ((_ summary: String, _ problem: String?) -> Void)?
+    public var onHeard: ((String) -> Void)?
+    public var onLog: ((String) -> Void)?
+
+    public private(set) var state = State.idle
+
+    private struct Risk: Equatable {
+        var name: String
+        var app: String
+        /// What the text fields said, so a yes to one text never sends another.
+        var fields: [String]
+    }
+
+    private let phone: any PhoneControl
+    private let session: LiveSession
+    private let timing: Timing
+
+    /// Goes up with every command and stop. Work from an earlier one sees that and ends.
+    private var turn = 0
+    private var active = false
+    private var look: Task<Observation, Error>?
+    private var ending: Task<Void, Never>?
+    private var work: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
+    private var screen: Observation?
+    private var heard = ""
+    private var said = ""
+    private var steps = 0
+    private var working = 0
+    private var asked: Risk?
+    private var approved: Risk?
+    private var began = ContinuousClock.now
+
+    public init(phone: any PhoneControl, session: LiveSession, timing: Timing = Timing()) {
+        self.phone = phone
+        self.session = session
+        self.timing = timing
+        session.onMessage = { [weak self] in self?.receive($0) }
+        session.onClose = { [weak self] in self?.closed($0) }
+    }
+
+    // MARK: - Talking
+
+    /// Starts a command. Whatever was running stops first.
+    public func beginTalk() {
+        let question = asked
+        abandon()
+        if session.needsReplacing { session.close() } else { asked = question }
+        turn += 1
+        active = true
+        heard = ""
+        said = ""
+        steps = 0
+        let current = turn
+        show(.listening, "")
+        session.send(["realtimeInput": ["activityStart": [String: Any]()]])
+        let phone = phone
+        look = Task { [weak self] in
+            let screen = try await phone.observe(includeImage: true)
+            guard let self, self.turn == current else { throw CancellationError() }
+            self.screen = screen
+            if let jpeg = screen.jpeg {
+                self.session.send(["realtimeInput": ["video": Self.image(jpeg)]])
+            }
+            self.session.send(["realtimeInput": ["text": Self.list(screen)]])
+            return screen
+        }
+    }
+
+    /// 16 kHz 16-bit mono microphone audio.
+    public func hear(_ audio: Data) {
+        guard state == .listening else { return }
+        session.send(["realtimeInput": ["audio": ["data": audio.base64EncodedString(), "mimeType": "audio/pcm;rate=16000"]]])
+    }
+
+    /// The user finished speaking. The command is sent once the screen has been too.
+    public func endTalk() {
+        guard state == .listening, let look else { return }
+        began = .now
+        approved = asked
+        asked = nil
+        show(.thinking, "")
+        let current = turn
+        ending = Task { [weak self] in
+            do {
+                _ = try await look.value
+                guard let self, self.turn == current else { return }
+                self.session.send(["realtimeInput": ["activityEnd": [String: Any]()]])
+                self.log("command sent")
+                self.watch()
+            } catch {
+                guard let self, self.turn == current else { return }
+                self.fail(Self.describe(error))
+            }
+        }
+    }
+
+    /// Stops everything: nothing more is pressed and the conversation is forgotten.
+    public func stop() {
+        let wasActive = active
+        abandon()
+        session.close()
+        show(.idle, "")
+        if wasActive { log("stopped") }
+    }
+
+    private func abandon() {
+        turn += 1
+        active = false
+        look?.cancel(); ending?.cancel(); work?.cancel(); watchdog?.cancel()
+        look = nil; ending = nil; work = nil; watchdog = nil
+        working = 0
+        asked = nil
+        approved = nil
+        onSilence?()
+    }
+
+    // MARK: - From the model
+
+    private func receive(_ message: [String: Any]) {
+        if let content = message["serverContent"] as? [String: Any] {
+            if let text = (content["inputTranscription"] as? [String: Any])?["text"] as? String, active {
+                heard += text
+                onHeard?(heard)
+            }
+            // While the user is speaking, anything the model still says belongs to the last command.
+            guard active, state != .listening else { return }
+            // Our next picture cut the last turn off; what it had begun to say is not an answer.
+            if content["interrupted"] as? Bool == true { said = ""; return }
+            if let text = (content["outputTranscription"] as? [String: Any])?["text"] as? String {
+                said += text
+                watch()
+            }
+            for part in (content["modelTurn"] as? [String: Any])?["parts"] as? [[String: Any]] ?? [] {
+                if let encoded = (part["inlineData"] as? [String: Any])?["data"] as? String, let audio = Data(base64Encoded: encoded) {
+                    onAudio?(audio)
+                    watch()
+                }
+            }
+            // A turn that ends without speech is the late end of the one before a tool call.
+            if content["turnComplete"] as? Bool == true, working == 0, !said.isEmpty { spoke() }
+        }
+        if let calls = (message["toolCall"] as? [String: Any])?["functionCalls"] as? [[String: Any]], active, state != .listening {
+            watchdog?.cancel()
+            working += 1
+            let previous = work, current = turn
+            work = Task { [weak self] in
+                await previous?.value
+                await self?.run(calls, turn: current)
+            }
+        }
+    }
+
+    private func spoke() {
+        watchdog?.cancel()
+        if asked != nil {
+            active = false
+            show(.asking, said)
+            log("asks: \(said)")
+            onQuestion?()
+        } else {
+            finish(said, problem: nil)
+        }
+    }
+
+    private func closed(_ why: String) {
+        log("connection closed: \(why)")
+        let lower = why.lowercased()
+        let reason = lower.contains("api key") ? "المفتاح غير صحيح. حطه من جديد في الإعدادات."
+            : lower.contains("quota") || lower.contains("exhausted") ? "خلص الحد المجاني حالياً. جرب بعد دقيقة."
+            : "انقطع الاتصال بـGemini."
+        // Between commands the service hangs up on its own; the next command connects again.
+        if active { fail(reason) } else if state == .asking { asked = nil; show(.idle, "") }
+    }
+
+    // MARK: - Doing
+
+    private func run(_ calls: [[String: Any]], turn current: Int) async {
+        guard turn == current else { return }
+        show(.acting, "")
+        var responses: [[String: Any]] = []
+        var told: [String] = []
+        var over: (summary: String, success: Bool)?
+        var index = 0
+        do {
+            while index < calls.count {
+                let name = calls[index]["name"] as? String ?? ""
+                let arguments = calls[index]["args"] as? [String: Any] ?? [:]
+                let results: [String]
+                if asked != nil {
+                    results = ["skipped: first ask the user"]
+                } else if name == "done" {
+                    over = (arguments["summary"] as? String ?? "", arguments["success"] as? Bool ?? true)
+                    results = ["ok"]
+                } else if let keys = keyRun(calls[index...]) {
+                    // Calculator and keypad keys do not move the screen, so they go in one request.
+                    try await phone.perform(taps: keys.map { .tap(element: $0.index) }, decidedFrom: screen!)
+                    guard turn == current else { return }
+                    approved = nil
+                    results = keys.map { "tapped \($0.name)" }
+                    try await settle(turn: current)
+                } else {
+                    results = [try await perform(name, arguments, turn: current)]
+                }
+                guard turn == current else { return }
+                for result in results {
+                    let call = calls[index]
+                    let callName = call["name"] as? String ?? ""
+                    steps += 1
+                    log("\(callName): \(result)")
+                    told.append("\(callName): \(result)")
+                    var response: [String: Any] = ["name": callName, "response": ["result": result], "scheduling": "SILENT"]
+                    if let id = call["id"] { response["id"] = id }
+                    responses.append(response)
+                    index += 1
+                }
+            }
+        } catch {
+            guard turn == current else { return }
+            fail(Self.describe(error))
+            return
+        }
+        working -= 1
+        session.send(["toolResponse": ["functionResponses": responses]])
+        if let over {
+            finish(over.summary, problem: over.success ? nil : (over.summary.isEmpty ? "ما قدرت أسويها." : over.summary))
+            return
+        }
+        guard steps <= 40 else {
+            fail("خطوات وايد وما خلص. وقفته.")
+            return
+        }
+        said = ""
+        var parts: [[String: Any]] = []
+        if let jpeg = screen?.jpeg { parts.append(["inlineData": Self.image(jpeg)]) }
+        let next = asked == nil ? "Continue the same command, or call done if it is finished." : "Ask the user now."
+        parts.append(["text": "Results: \(told.joined(separator: "; "))\n\(screen.map(Self.list) ?? "")\n\(next)"])
+        session.send(["clientContent": ["turns": [["role": "user", "parts": parts] as [String: Any]], "turnComplete": true] as [String: Any]])
+        show(.thinking, "")
+        watch()
+    }
+
+    /// The taps at the start of `calls` when there are several and all are listed keys.
+    private func keyRun(_ calls: ArraySlice<[String: Any]>) -> [ScreenElement]? {
+        guard let screen else { return nil }
+        var keys: [ScreenElement] = []
+        for call in calls {
+            guard call["name"] as? String == "tap", let arguments = call["args"] as? [String: Any],
+                  case .element(let element) = Targeting.find(arguments, on: screen), element.isKey else { break }
+            keys.append(element)
+        }
+        return keys.count > 1 ? keys : nil
+    }
+
+    /// Does one thing and looks at the screen again. The answer is for the model.
+    private func perform(_ name: String, _ arguments: [String: Any], turn current: Int) async throws -> String {
+        guard let screen else { return "not done: no screen yet" }
+        let action: Action
+        var result = "ok"
+        // A yes covers only the very next thing done.
+        let yes = approved
+        if name != "wait" { approved = nil }
+        switch name {
+        case "tap":
+            let x: Double, y: Double, target: String
+            switch Targeting.find(arguments, on: screen) {
+            case .element(let element):
+                (action, x, y, target) = (.tap(element: element.index), element.centerX, element.centerY, element.name)
+            case .point(let px, let py, let label):
+                (action, x, y, target) = (.tapPoint(x: px, y: py), px, py, label)
+            case .none(let why):
+                return why
+            }
+            if RiskCheck.isRisky(x: x, y: y, name: target, on: screen), let answer = needsYes(target, on: screen, given: yes) { return answer }
+            result = "tapped \(target)"
+        case "press_enter":
+            if RiskCheck.returnMaySend(on: screen), let answer = needsYes("return key", on: screen, given: yes) { return answer }
+            action = .enter
+        case "type_text":
+            if screen.elements.contains(where: { $0.kind == "SecureTextField" }) {
+                return "not typed: this screen has a password field. The user types here themself. Call done and say so."
+            }
+            // A line break typed into some apps sends.
+            let text = (arguments["text"] as? String ?? "").replacingOccurrences(of: "\r", with: "")
+            action = .type(text: RiskCheck.returnMaySend(on: screen) ? text.replacingOccurrences(of: "\n", with: " ") : text)
+        case "swipe":
+            guard let direction = SwipeDirection(rawValue: arguments["direction"] as? String ?? "") else { return "not done: unknown direction" }
+            action = .swipe(direction)
+        case "open_app":
+            action = .open(app: arguments["name"] as? String ?? "")
+        case "home":
+            action = .home
+        case "wait":
+            action = .wait(seconds: min(5, (arguments["seconds"] as? NSNumber)?.doubleValue ?? 1))
+        default:
+            return "not done: unknown tool"
+        }
+        do {
+            try await phone.perform(action, decidedFrom: screen)
+        } catch RunnerError.rpc(_, let message) {
+            result = "failed: \(message.prefix(200))"
+        }
+        guard turn == current else { throw CancellationError() }
+        try await settle(turn: current)
+        return result
+    }
+
+    /// nil when the user has just said yes to exactly this; otherwise the answer for the model.
+    private func needsYes(_ name: String, on screen: Observation, given: Risk?) -> String? {
+        let risk = Risk(name: name, app: screen.appBundleID, fields: screen.elements.filter(\.isTextInput).map(\.label))
+        if given == risk {
+            guard RiskCheck.refuses(heard) else { return nil }
+            return "NOT DONE: the user said no. Leave it and call done."
+        }
+        asked = risk
+        return "NOT DONE: this needs the user's yes. Ask the user in one short sentence that says exactly what will happen, call no tool, and wait."
+    }
+
+    /// Looks at the screen after an action, and once more when nothing has changed yet.
+    private func settle(turn current: Int) async throws {
+        try await Task.sleep(for: timing.settle)
+        let before = screen
+        var now = try await phone.observe(includeImage: true)
+        if now.elements == before?.elements, now.appBundleID == before?.appBundleID {
+            try await Task.sleep(for: timing.secondLook)
+            now = try await phone.observe(includeImage: true)
+        }
+        guard turn == current else { throw CancellationError() }
+        screen = now
+    }
+
+    // MARK: - Ending
+
+    private func finish(_ summary: String, problem: String?) {
+        watchdog?.cancel()
+        active = false
+        asked = nil
+        approved = nil
+        show(.idle, problem ?? summary)
+        log(problem.map { "ended: \($0)" } ?? "finished: \(summary)")
+        onFinish?(summary, problem)
+    }
+
+    private func fail(_ reason: String) {
+        abandon()
+        session.close()
+        finish("", problem: reason)
+    }
+
+    private func watch() {
+        watchdog?.cancel()
+        let current = turn, silence = timing.silence
+        watchdog = Task { [weak self] in
+            try? await Task.sleep(for: silence)
+            guard !Task.isCancelled, let self, self.turn == current, self.active, self.working == 0 else { return }
+            self.fail("Gemini ما رد.")
+        }
+    }
+
+    private func show(_ state: State, _ detail: String) {
+        self.state = state
+        onState?(state, detail)
+    }
+
+    private func log(_ line: String) {
+        let elapsed = (ContinuousClock.now - began).components
+        let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+        onLog?(String(format: "%6.2f  ", seconds) + line)
+    }
+
+    // MARK: - Words and pictures
+
+    private static func image(_ jpeg: Data) -> [String: Any] {
+        ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()]
+    }
+
+    static func list(_ screen: Observation) -> String {
+        let lines = screen.elements.prefix(150).map { "\($0.index) \($0.kind) \"\($0.name.prefix(100))\"" }
+        return "App: \(screen.appBundleID)\(screen.keyboardVisible ? ", keyboard open" : "")\nScreen elements:\n" + lines.joined(separator: "\n")
+    }
+
+    public static func describe(_ error: Error) -> String {
+        switch error as? RunnerError {
+        case .unreachable: "برنامج iCTRL مو شغال. افتحه من الشاشة الرئيسية وارجع."
+        case .timeout: "iCTRL تأخر وايد وما رد."
+        case .phoneLocked: "التلفون مقفل. افتحه أول."
+        case .notPaired, .unauthorized: "لازم توافق على ربط iCTRL من جديد. وقف وشغل."
+        case .pairingDenied: "ما انقبل الربط مع iCTRL."
+        default: (error as? LocalizedError)?.errorDescription ?? "\(error)"
+        }
+    }
+}
+
+/// Finds what the model means by a tap. A tap never lands on something with another name than
+/// the one the model gave.
+enum Targeting {
+    enum Target {
+        case element(ScreenElement)
+        case point(x: Double, y: Double, label: String)
+        case none(String)
+    }
+
+    static func find(_ arguments: [String: Any], on screen: Observation) -> Target {
+        let label = arguments["label"] as? String ?? ""
+        let number = (arguments["number"] as? NSNumber)?.intValue ?? 0
+        if let element = screen.element(number), matches(element, label) { return .element(element) }
+
+        let wanted = simple(label)
+        guard !wanted.isEmpty else { return .none("not tapped: give the element's label") }
+        let same = screen.elements.filter { simple($0.label) == wanted || simple($0.identifier) == wanted }
+        let near = same.isEmpty ? screen.elements.filter { matches($0, label) } : same
+        if near.count == 1 { return .element(near[0]) }
+        if near.count > 1 {
+            return .none("not tapped: several elements fit \"\(label)\": \(near.prefix(8).map { String($0.index) }.joined(separator: ", ")). Give the right number.")
+        }
+        if number == 0, let x = (arguments["x"] as? NSNumber)?.doubleValue, let y = (arguments["y"] as? NSNumber)?.doubleValue,
+           (0...1000).contains(x), (0...1000).contains(y) {
+            return .point(x: x / 1000 * screen.width, y: y / 1000 * screen.height, label: label)
+        }
+        return .none("not tapped: \"\(label)\" is not on the screen now. Use the new list.")
+    }
+
+    private static func matches(_ element: ScreenElement, _ label: String) -> Bool {
+        let wanted = simple(label)
+        guard !wanted.isEmpty else { return false }
+        return [simple(element.label), simple(element.identifier)].contains { name in
+            guard !name.isEmpty else { return false }
+            if name == wanted { return true }
+            return min(name.count, wanted.count) >= 3 && (name.contains(wanted) || wanted.contains(name))
+        }
+    }
+
+    private static func simple(_ text: String) -> String {
+        RiskCheck.plain(text).lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+}
