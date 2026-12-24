@@ -6,12 +6,15 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: xcode-27
+    runs-on: ubuntu-latest
+    container: swift:6.4.0
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: swift test --package-path Core/GeminiAgent
+  # Only on request: Mac runners are scarce and can queue for a long time.
   ipa:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
