@@ -32,6 +32,7 @@ struct HomeView: View {
             .accessibilityLabel("تكلم")
 
             Text(status).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+            if !voice.modelName.isEmpty { Text(voice.modelName).font(.footnote).foregroundStyle(.secondary) }
 
             VStack(alignment: .leading, spacing: 10) {
                 if !voice.heard.isEmpty { Text(voice.heard).foregroundStyle(.secondary) }
@@ -131,6 +132,21 @@ struct SettingsView: View {
                 .disabled(voice.isRunning)
 
                 Section {
+                    Picker("الموديل", selection: $voice.options.model) {
+                        Text("Live 1").tag(LiveModel.live1)
+                        Text("Live 4").tag(LiveModel.live4)
+                    }
+                    Picker("الصوت", selection: $voice.options.voice) {
+                        Text("الأصلي").tag("")
+                        ForEach(LiveOptions.voices, id: \.self) { Text($0).tag($0) }
+                    }
+                } header: {
+                    Text("الموديل والصوت")
+                } footer: {
+                    Text("Live 1 أحدث، بس حده المجاني قليل باليوم. إذا خلص، يكمل Live 4 بروحه ويرجع يجرب Live 1 بعدين. التغيير يشتغل من الأمر اللي بعده.")
+                }
+
+                Section {
                     if voice.jobs.isEmpty { Text("ما علمته شي للحين.").foregroundStyle(.secondary) }
                     ForEach(voice.jobs) { job in
                         DisclosureGroup(job.name) {
@@ -190,7 +206,7 @@ struct SettingsView: View {
         guard let key else { return }
         checking = true
         defer { checking = false }
-        var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(LiveSession.model)")!, timeoutInterval: 10)
+        var request = URLRequest(url: URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(LiveModel.live4.rawValue)")!, timeoutInterval: 10)
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         guard let (_, response) = try? await URLSession.shared.data(for: request), let status = (response as? HTTPURLResponse)?.statusCode else {
             result = "ما في اتصال بالإنترنت."

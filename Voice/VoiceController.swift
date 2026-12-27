@@ -5,7 +5,7 @@ import GeminiAgent
 import RunnerClient
 import UIKit
 
-/// The app's one session: microphone, Gemini 4 Live and the phone.
+/// The app's one session: microphone, Gemini Live and the phone.
 @MainActor
 final class VoiceController: ObservableObject {
     static let shared = VoiceController()
@@ -29,6 +29,19 @@ final class VoiceController: ObservableObject {
     }
     /// Too many commands failed one after the other, so it waits for the button.
     var handsFreeWaits: Bool { problemsInARow >= 3 }
+
+    /// The model and the voice, kept between launches.
+    @Published var options = LiveOptions(model: LiveModel(rawValue: UserDefaults.standard.string(forKey: "model") ?? "") ?? .live1,
+                                         voice: UserDefaults.standard.string(forKey: "voice") ?? "") {
+        didSet {
+            UserDefaults.standard.set(options.model.rawValue, forKey: "model")
+            UserDefaults.standard.set(options.voice, forKey: "voice")
+            session?.options = options
+        }
+    }
+    /// The model working now, for the screen.
+    @Published private(set) var modelName = ""
+    private var session: LiveSession?
 
     /// The jobs the user taught.
     @Published private(set) var jobs: [Job] = []
@@ -71,7 +84,13 @@ final class VoiceController: ObservableObject {
             }
             let phone = try await connectRunner()
             try audio.start { [weak self] in self?.microphone($0, $1) }
-            connect(LiveAgent(phone: phone, session: LiveSession(apiKey: key), errors: PhoneErrors.agent, jobs: book))
+            let session = LiveSession(apiKey: key, options: options)
+            session.onModel = { [weak self] model, standsIn in
+                self?.modelName = model.title + (standsIn ? " (احتياطي)" : "")
+                self?.add("model: \(model.rawValue)\(standsIn ? ", standing in" : "")")
+            }
+            self.session = session
+            connect(LiveAgent(phone: phone, session: session, errors: PhoneErrors.agent, jobs: book))
             problemsInARow = 0
             isRunning = true
             keepMicrophoneAlive()
@@ -85,6 +104,8 @@ final class VoiceController: ObservableObject {
     func stop() {
         agent?.stop()
         agent = nil
+        session = nil
+        modelName = ""
         watch?.invalidate()
         watch = nil
         monitor?.stop()
@@ -258,5 +279,14 @@ final class VoiceController: ObservableObject {
     private func add(_ line: String) {
         log.append(line)
         if log.count > 300 { log.removeFirst(log.count - 300) }
+    }
+}
+
+extension LiveModel {
+    var title: String {
+        switch self {
+        case .live1: "Live 1"
+        case .live4: "Live 4"
+        }
     }
 }
