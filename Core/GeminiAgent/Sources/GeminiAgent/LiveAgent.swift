@@ -83,6 +83,8 @@ public final class LiveAgent {
     /// The model has been given the record in this command, so its steps are not made up.
     private var hasRecord = false
     private var stepLimit = 40
+    /// The last tap that changed nothing, and how many times in a row.
+    private var vain = (what: "", count: 0)
 
     /// Goes up with every command and stop. Work from an earlier one sees that and ends.
     private var turn = 0
@@ -126,6 +128,7 @@ public final class LiveAgent {
         actions = []
         stepLimit = 40
         hasRecord = false
+        vain = ("", 0)
         turn += 1
         active = true
         heard = ""
@@ -322,6 +325,10 @@ public final class LiveAgent {
             finish(over.summary, problem: over.success ? nil : (over.summary.isEmpty ? "ما قدرت أسويها." : over.summary))
             return
         }
+        guard vain.count < 3 else {
+            finish("", problem: "ضغطت أكثر من مرة وما تغير شي، فوقفت.")
+            return
+        }
         guard steps <= stepLimit else {
             fail("خطوات وايد وما خلص. وقفته.")
             return
@@ -421,6 +428,11 @@ public final class LiveAgent {
         if !result.hasPrefix("failed"), let line = Self.describe(action, result) { actions.append(line) }
         guard turn == current else { throw CancellationError() }
         try await settle(turn: current)
+        if action.isTap {
+            let same = self.screen.map { $0.elements == screen.elements && $0.appBundleID == screen.appBundleID && $0.jpeg == screen.jpeg } ?? false
+            vain = !same ? ("", 0) : (result, vain.what == result ? vain.count + 1 : 1)
+            if same { result += " (nothing changed on the screen)" }
+        }
         return result
     }
 
@@ -546,6 +558,15 @@ public final class LiveAgent {
     static func list(_ screen: Observation) -> String {
         let lines = screen.elements.prefix(150).map { "\($0.index) \($0.kind) \"\($0.name.prefix(100))\"" }
         return "App: \(screen.appBundleID)\(screen.keyboardVisible ? ", keyboard open" : "")\nScreen elements:\n" + lines.joined(separator: "\n")
+    }
+}
+
+private extension Action {
+    var isTap: Bool {
+        switch self {
+        case .tap, .tapPoint: true
+        default: false
+        }
     }
 }
 
