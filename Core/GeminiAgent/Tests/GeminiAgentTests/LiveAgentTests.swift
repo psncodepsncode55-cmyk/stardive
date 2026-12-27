@@ -9,10 +9,12 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
     private let stream: AsyncThrowingStream<String, Error>
     private let input: AsyncThrowingStream<String, Error>.Continuation
     private var replies: [[String: Any]]
-    let closeText = ""
+    /// Not empty: the service hangs up with this text instead of starting.
+    let closeText: String
 
-    init(_ replies: [[String: Any]]) {
+    init(_ replies: [[String: Any]], refuses: String = "") {
         self.replies = replies
+        closeText = refuses
         (stream, input) = AsyncThrowingStream.makeStream(of: String.self)
     }
 
@@ -28,6 +30,7 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
         let message = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
         let answer: [String: Any]? = lock.withLock {
             log.append(message)
+            if message["setup"] != nil, !closeText.isEmpty { input.finish(); return nil }
             if message["setup"] != nil { return ["setupComplete": [String: Any]()] }
             let live = message["realtimeInput"] as? [String: Any]
             guard message["clientContent"] != nil || live?["activityEnd"] != nil, !replies.isEmpty else { return nil }
@@ -43,6 +46,12 @@ private final class FakeSocket: LiveSocket, @unchecked Sendable {
     }
 
     func close() { input.finish() }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = -1
+    func up() -> Int { lock.withLock { value += 1; return value } }
 }
 
 private actor FakePhone: PhoneControl {
@@ -207,6 +216,49 @@ final class LiveAgentTests: XCTestCase {
         agent.beginTalk(); agent.endTalk()
         try await wait { self.problem != nil }
         XCTAssertEqual(agent.state, .idle)
+    }
+
+    private func model(_ socket: FakeSocket) -> String? { (socket.sent.first?["setup"] as? [String: Any])?["model"] as? String }
+
+    func testLive4GoesOnWhenLive1IsUsedUp() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": []])
+        let done = call("done", ["success": true, "summary": "تم"])
+        let sockets = [FakeSocket([], refuses: "1011 You exceeded your current quota"), FakeSocket([done, done])]
+        let next = Counter()
+        let session = LiveSession(options: LiveOptions(voice: "Kore"), connect: { sockets[next.up()] })
+        var models: [LiveModel] = []
+        session.onModel = { model, _ in models.append(model) }
+        let agent = LiveAgent(phone: phone, session: session)
+        agent.onFinish = { [weak self] in self?.summary = $0; self?.problem = $1 }
+        agent.beginTalk(); agent.hear(Data([0, 0])); agent.endTalk()
+        try await wait { self.summary != nil }
+        XCTAssertNil(problem)
+        XCTAssertEqual(models, [.live1, .live4])
+        XCTAssertEqual(model(sockets[0]), "models/gemini-live-1")
+        XCTAssertEqual(model(sockets[1]), "models/gemini-4-live")
+        XCTAssertTrue(sockets[1].kinds.contains("audio"), "the command itself is sent again")
+        let setup = try XCTUnwrap(sockets[1].sent.first?["setup"] as? [String: Any])
+        XCTAssertTrue("\(setup["generationConfig"] ?? "")".contains("Kore"))
+    }
+
+    func testAWrongKeyIsNotTriedOnAnotherModel() async throws {
+        let sockets = [FakeSocket([], refuses: "1007 API key not valid"), FakeSocket([])]
+        let next = Counter()
+        let agent = LiveAgent(phone: FakePhone(at: "a", screens: ["a": []]), session: LiveSession(connect: { sockets[next.up()] }))
+        agent.onFinish = { [weak self] in self?.summary = $0; self?.problem = $1 }
+        agent.beginTalk()
+        try await wait { self.problem != nil }
+        XCTAssertTrue(sockets[1].sent.isEmpty)
+    }
+
+    func testTappingInVainStops() async throws {
+        let phone = FakePhone(at: "a", screens: ["a": [element(1, "Icon", "Notes", y: 0)]])
+        let tap = call("tap", ["number": 1, "label": "Notes"])
+        let (agent, _) = make(phone, [tap, tap, tap, tap, tap])
+        agent.beginTalk(); agent.endTalk()
+        try await wait { self.problem != nil }
+        let done = await phone.done
+        XCTAssertEqual(done.count, 3)
     }
 
     /// What the tools answered, in order.
