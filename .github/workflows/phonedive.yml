@@ -1,0 +1,64 @@
+# Builds PhoneDive by Omar Altamimi (https://github.com/tamtom/phonedive, GPL-3.0) from its unchanged source.
+# Only difference: the package leaves out PhoneDive's own VPN extension, which needs a paid Apple team.
+# The app then shares a VPN that returns 10.7.0.1 to the phone (for example sing-box with loopback_address).
+name: PhoneDive
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    # Xcode 27 Macs are scarce; two tries raise the chance of getting one.
+    strategy:
+      fail-fast: false
+      matrix:
+        try: [1, 2]
+    runs-on: xcode-27
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: tamtom/phonedive
+          ref: 8d2798acd43024428973f0808d12eea89acf6528
+      - name: Tools
+        run: |
+          xcodebuild -version
+          command -v rg || brew install ripgrep
+          rustup toolchain install 1.95.0 --profile minimal --target aarch64-apple-ios --target aarch64-apple-ios-sim
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Native parts
+        working-directory: ios
+        run: |
+          python3 Scripts/bootstrap.py
+          bash Scripts/build-native.sh
+          bash Scripts/prepare-webrtc.sh
+      - name: Build without signing (iloader signs it on the PC)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          echo 'PHONEDIVE_BUNDLE_ID = app.phonedive.own' > Config/Local.xcconfig
+          xcodegen generate --spec project.yml
+          xcodebuild -project PhoneDive.xcodeproj -scheme PhoneDive -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath DerivedData \
+            -skipMacroValidation -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO build \
+            | tee "$RUNNER_TEMP/build.log" | grep -E 'error:|BUILD'
+      - name: Package
+        working-directory: ios
+        run: |
+          app=DerivedData/Build/Products/Release-iphoneos/PhoneDive.app
+          ls "$app/PlugIns"
+          rm -rf "$app/PlugIns/PhoneDiveTunnel.appex"
+          python3 Scripts/package-unsigned.py "$app"
+          cat .build/SHA256SUMS
+      - if: failure()
+        run: tail -n 120 "$RUNNER_TEMP/build.log" || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhoneDive-${{ matrix.try }}
+          path: ios/.build/PhoneDive-unsigned.ipa
+          if-no-files-found: error
