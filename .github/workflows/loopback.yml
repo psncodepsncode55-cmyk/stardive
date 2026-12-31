@@ -1,0 +1,15 @@
+# Checks that sing-box accepts the local-only profile in phonedive/loopback.json.
+name: Loopback profile
+on:
+  push:
+    paths: [phonedive/loopback.json, .github/workflows/loopback.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker run --rm -v "$PWD/phonedive:/p:ro" ghcr.io/sagernet/sing-box:v1.14.15 check -c /p/loopback.json
