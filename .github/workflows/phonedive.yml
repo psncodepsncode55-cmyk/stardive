@@ -1,13 +1,40 @@
-# Builds PhoneDive by Omar Altamimi (https://github.com/tamtom/phonedive, GPL-3.0) from its unchanged source.
-# Only difference: the package leaves out PhoneDive's own VPN extension, which needs a paid Apple team.
-# The app then shares a VPN that returns 10.7.0.1 to the phone (for example sing-box with loopback_address).
+# Builds PhoneDive by Omar Altamimi (https://github.com/tamtom/phonedive, GPL-3.0) from source, with two changes:
+# - without its own VPN extension, which needs a paid Apple team;
+# - with SideStore's em_proxy (https://github.com/SideStore/em_proxy, AGPL-3.0), so the free WireGuard app
+#   carries the local connection instead (phonedive/add_em_proxy.py).
 name: PhoneDive
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
+  emproxy:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: SideStore/em_proxy
+          ref: 6e117e140ca7cff4ff106bdefa18147552a0e592 # v0.9.3
+      - run: |
+          rustup target add aarch64-apple-ios
+          export IPHONEOS_DEPLOYMENT_TARGET=26.0
+          cargo build --release --locked --target aarch64-apple-ios
+          # One object that shows only the two functions, so its Rust runtime cannot clash with PhoneDive's.
+          xcrun -sdk iphoneos ld -r -arch arm64 -platform_version ios 26.0 26.0 \
+            -u _start_emotional_damage -u _stop_emotional_damage \
+            -exported_symbol _start_emotional_damage -exported_symbol _stop_emotional_damage \
+            target/aarch64-apple-ios/release/libem_proxy.a -o emproxy.o
+          nm -gU emproxy.o
+          test "$(nm -gU emproxy.o | wc -l | tr -d ' ')" = 2
+          nm -u emproxy.o | head -80
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emproxy
+          path: emproxy.o
+          if-no-files-found: error
   ipa:
+    needs: emproxy
     # Xcode 27 Macs are scarce; two tries raise the chance of getting one.
     strategy:
       fail-fast: false
@@ -22,6 +49,13 @@ jobs:
         with:
           repository: tamtom/phonedive
           ref: 8d2798acd43024428973f0808d12eea89acf6528
+      - uses: actions/checkout@v4
+        with:
+          path: own
+      - uses: actions/download-artifact@v4
+        with:
+          name: emproxy
+          path: ios/.build/emproxy
       - name: Tools
         run: |
           xcodebuild -version
@@ -41,6 +75,7 @@ jobs:
         working-directory: ios
         run: |
           set -o pipefail
+          python3 ../own/phonedive/add_em_proxy.py
           echo 'PHONEDIVE_BUNDLE_ID = app.phonedive.own' > Config/Local.xcconfig
           xcodegen generate --spec project.yml
           xcodebuild -project PhoneDive.xcodeproj -scheme PhoneDive -configuration Release \

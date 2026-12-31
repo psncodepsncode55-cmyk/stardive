@@ -1,0 +1,23 @@
+# Xcode 27 Macs are often all busy, and GitHub then fails the job after 15 minutes without starting it.
+# Ask again in that case only (at most 8 tries); a real build error is left alone.
+name: PhoneDive retry
+on:
+  workflow_run:
+    workflows: [PhoneDive]
+    types: [completed]
+permissions:
+  actions: write
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 8
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - run: |
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs?filter=latest" --jq '[.jobs[] | select(.conclusion != "success") | (.steps | length)]')
+          echo "steps of the failed jobs: $jobs"
+          if [ "$(jq 'length > 0 and all(. == 0)' <<<"$jobs")" = true ]; then gh run rerun "$RUN" --failed; fi
