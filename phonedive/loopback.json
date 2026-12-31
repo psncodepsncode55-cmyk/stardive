@@ -1,5 +1,5 @@
 {
-  "log": { "level": "warn" },
+  "log": { "level": "debug" },
   "dns": {
     "servers": [{ "type": "local", "tag": "local" }],
     "final": "local"
@@ -11,15 +11,16 @@
       "address": ["172.19.0.1/30"],
       "mtu": 1500,
       "auto_route": true,
-      "route_address": ["10.7.0.1/32"],
-      "loopback_address": ["10.7.0.1"]
+      "route_address": ["10.7.0.1/32"]
     }
   ],
   "outbounds": [{ "type": "direct", "tag": "direct" }],
   "route": {
-    "rules": [{ "port": 53, "action": "hijack-dns" }],
+    "rules": [
+      { "port": 53, "action": "hijack-dns" },
+      { "ip_cidr": ["10.7.0.1/32"], "action": "route", "outbound": "direct", "override_address": "127.0.0.1" }
+    ],
     "final": "direct",
-    "auto_detect_interface": true,
     "default_domain_resolver": "local"
   }
 }
