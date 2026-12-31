@@ -25,9 +25,12 @@ jobs:
             -u _start_emotional_damage -u _stop_emotional_damage \
             -exported_symbol _start_emotional_damage -exported_symbol _stop_emotional_damage \
             target/aarch64-apple-ios/release/libem_proxy.a -o emproxy.o
-          nm -gU emproxy.o
-          test "$(nm -gU emproxy.o | wc -l | tr -d ' ')" = 2
-          nm -u emproxy.o | head -80
+          # Rust's own library carries bitcode that Apple's older tools cannot read; the machine code is what counts.
+          xcrun bitcode_strip -r emproxy.o -o stripped.o && mv stripped.o emproxy.o
+          file emproxy.o
+          nm --no-llvm-bc -gU emproxy.o | tee names.txt
+          test "$(grep -c emotional_damage names.txt)" = 2
+          test "$(wc -l < names.txt | tr -d ' ')" = 2
       - uses: actions/upload-artifact@v4
         with:
           name: emproxy
